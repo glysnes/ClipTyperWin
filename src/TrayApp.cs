@@ -13,10 +13,13 @@ sealed class TrayApp : ApplicationContext
     readonly NotifyIcon icon = new();
     readonly ContextMenuStrip menu = new();
     readonly Control ui = new();   // for å komme tilbake til UI-tråden fra skrivetråden
+    readonly ClipboardHistory history = new();
+    readonly Picker picker;
     EscWatcher? escWatcher;
     bool busy;
 
     const string TypeHotKeyText = "Ctrl+Alt+Shift+V";
+    const string HistoryHotKeyText = "Ctrl+Shift+V";
 
     static string Version =>
         Assembly.GetExecutingAssembly().GetCustomAttribute<AssemblyInformationalVersionAttribute>()
@@ -25,6 +28,9 @@ sealed class TrayApp : ApplicationContext
     public TrayApp()
     {
         ui.CreateControl();
+        picker = new Picker(ui);
+        history.Vault = settings.PersistHistory ? new HistoryVault() : null;
+        history.Restore();
 
         icon.Icon = TrayIcons.Idle();
         icon.Text = "ClipTyper";
@@ -40,11 +46,15 @@ sealed class TrayApp : ApplicationContext
         menu.Opening += (_, _) => BuildMenu();
         BuildMenu();
 
+        var taken = new List<string>();
         if (!hotKeys.Register(Keys.V, Native.MOD_CONTROL | Native.MOD_ALT | Native.MOD_SHIFT, () => Start(countdown: 0)))
+            taken.Add(TypeHotKeyText);
+        if (!hotKeys.Register(Keys.V, Native.MOD_CONTROL | Native.MOD_SHIFT, PickHistory))
+            taken.Add(HistoryHotKeyText);
+        if (taken.Count > 0)
         {
             icon.ShowBalloonTip(5000, "ClipTyper",
-                $"{TypeHotKeyText} er allerede i bruk av et annet program. Skriving fra menyen virker fortsatt.",
-                ToolTipIcon.Warning);
+                $"{string.Join(" og ", taken)} er allerede i bruk av et annet program.", ToolTipIcon.Warning);
         }
 
         if (!settings.AutostartInitialized)   // slås på ved første oppstart, som på Mac
@@ -67,6 +77,19 @@ sealed class TrayApp : ApplicationContext
             Start(settings.CountdownSeconds);
         });
         Add("Send Ctrl+Alt+Delete til Remote Desktop", SendCtrlAltDelete, enabled: tracker.LastIsRdp);
+        Label($"Historikk\t{HistoryHotKeyText}");
+        var remove = new ToolStripMenuItem("Fjern element") { Padding = new Padding(12, 0, 0, 0) };
+        if (history.Items.Count == 0) remove.DropDownItems.Add(new ToolStripMenuItem("Historikken er tom") { Enabled = false });
+        foreach (var clip in history.Items)
+        {
+            var title = clip.Concealed ? "••••••" : clip.Text.Trim().Replace("\r", "").Replace("\n", " ⏎ ");
+            if (title.Length > 50) title = title[..50] + "…";
+            var text = clip.Text;
+            remove.DropDownItems.Add(Item(title.Replace("&", "&&"), () => history.Remove(text)));
+        }
+        menu.Items.Add(remove);
+        Add("Tøm historikken", history.Clear, indent: true);
+        Add("Husk etter omstart (kryptert)", TogglePersistHistory, check: settings.PersistHistory, indent: true);
         menu.Items.Add(new ToolStripSeparator());
 
         Label("Oppsett på målmaskinen:");
@@ -100,6 +123,8 @@ sealed class TrayApp : ApplicationContext
         Label($"Versjon {Version}");
         menu.Items.Add(new ToolStripSeparator());
         Label("Esc avbryter skriving");
+        Label("Hold Alt ved slipp av Ctrl+Shift+V for å skrive som tastetrykk");
+        Label("I Remote Desktop skrives det alltid – Alt limer inn");
         Add("Avslutt", Quit);
     }
 
@@ -125,6 +150,13 @@ sealed class TrayApp : ApplicationContext
         settings.Save();
     }
 
+    void TogglePersistHistory()
+    {
+        settings.PersistHistory ^= true;
+        settings.Save();
+        history.Vault = settings.PersistHistory ? new HistoryVault() : null;   // av: lagret historikk slettes
+    }
+
     void ToggleAutostart()
     {
         try { Autostart.Enabled = !Autostart.Enabled; }
@@ -134,6 +166,8 @@ sealed class TrayApp : ApplicationContext
     void Quit()
     {
         icon.Visible = false;
+        picker.Dispose();
+        history.Dispose();   // lagrer historikken
         hotKeys.Dispose();
         tracker.Dispose();
         escWatcher?.Dispose();
@@ -150,12 +184,134 @@ sealed class TrayApp : ApplicationContext
 
     void Start(int countdown)
     {
-        if (busy) return;
+        if (busy || picker.ActiveKind != null) return;
         string? clip = null;
         try { if (Clipboard.ContainsText()) clip = Clipboard.GetText(); }
         catch { /* utklippstavlen er låst av et annet program */ }
         if (string.IsNullOrEmpty(clip)) { SystemSounds.Beep.Play(); return; }
         TypeText(clip, countdown, secret: false, clearClipboard: settings.ClearAfter);
+    }
+
+    // MARK: Bla-og-slipp
+
+    void PickHistory()
+    {
+        if (picker.ActiveKind is { } kind)
+        {
+            if (kind == Picker.Kind.History) picker.Advance();
+            return;
+        }
+        if (busy) return;
+        var items = history.Items.ToList();   // øyeblikksbilde: lista kan endres mens man blar
+        picker.Begin(new Picker.Session
+        {
+            Kind = Picker.Kind.History,
+            Title = "Historikk",
+            Count = items.Count,
+            TypeByDefault = ForegroundTracker.IsRdp(Native.GetForegroundWindow()),
+            Target = settings.Target,
+            Label = i => items[i].Concealed ? "••••••" : items[i].Text,
+            Concealed = i => items[i].Concealed,
+            Code = true,
+            Commit = (i, c) =>
+            {
+                history.Promote(items[i]);
+                Deliver(items[i].Text, secret: items[i].Concealed, c.TypeIt, codeMode: c.Code, target: c.Target);
+            },
+            Remove = i => history.Remove(items[i].Text),
+        });
+    }
+
+    /// username: skrives/limes inn først, med Tab før teksten (innloggingsskjemaer)
+    /// transient: holdes utenfor historikken, og utklippstavlen settes tilbake etterpå (funksjoner)
+    void Deliver(string text, bool secret, bool typeIt, bool pressEnter = false, bool codeMode = false,
+                 string? username = null, bool transient = false, Target? target = null)
+    {
+        if (typeIt)
+            TypeText(text, countdown: 0, secret, clearClipboard: false, pressEnter, codeMode, username, target);
+        else
+            Paste(text, secret, pressEnter, username, transient);
+    }
+
+    /// Legger teksten på utklippstavlen og sender Ctrl+V. Hemmeligheter merkes, så de holdes utenfor
+    /// Windows' utklippshistorikk og skysynkronisering, og forrige innhold settes tilbake etterpå.
+    /// pressEnter: Enter sendes litt etter Ctrl+V, så mottakeren rekker å lime inn først.
+    /// username: limes inn først, så Tab, så teksten.
+    void Paste(string text, bool secret, bool pressEnter = false, string? username = null, bool transient = false)
+    {
+        var saved = secret || transient ? SnapshotClipboard() : null;
+        // Brukernavnet er ikke hemmelig, men skal heller ikke havne i historikken
+        uint ours = username != null ? Put(username, hide: true) : Put(text, hide: secret || transient);
+        if (ours == 0) { SystemSounds.Beep.Play(); return; }
+
+        var opts = new Typer.Options { DelayMs = settings.DelayMs };
+        new Thread(() =>
+        {
+            Typer.WaitForModifierRelease(500);
+            if (username != null)
+            {
+                Typer.CtrlV();
+                Thread.Sleep(200);
+                typer.PressTab(opts);
+                Thread.Sleep(TabPauseMs);
+                ours = (uint)ui.Invoke(() => Put(text, hide: secret || transient));
+            }
+            Typer.CtrlV();
+            if (pressEnter)
+            {
+                Thread.Sleep(150);
+                typer.PressEnter(opts);
+            }
+            if (saved == null) return;
+            Thread.Sleep(1500);
+            OnUi(() =>
+            {
+                if (Native.GetClipboardSequenceNumber() != ours) return;   // brukeren har kopiert noe nytt
+                try { Clipboard.SetDataObject(saved, copy: true); } catch { }
+            });
+        }) { IsBackground = true }.Start();
+    }
+
+    /// Pause etter Tab mellom brukernavn og passord – innloggingsskjemaer (særlig over RDP) bruker litt tid
+    /// på å flytte fokus, og uten pausen forsvinner første tegn i passordet
+    const int TabPauseMs = 400;
+
+    /// Skriver til utklippstavlen og returnerer sekvensnummeret (0 = feilet).
+    /// hide: holdes utenfor ClipTypers egen historikk, Windows' utklippshistorikk og skysynkronisering.
+    static uint Put(string s, bool hide)
+    {
+        var data = new DataObject();
+        data.SetText(s, TextDataFormat.UnicodeText);
+        if (hide)
+        {
+            data.SetData("ExcludeClipboardContentFromMonitorProcessing", new MemoryStream(new byte[4]));
+            data.SetData("CanIncludeInClipboardHistory", new MemoryStream(new byte[4]));   // DWORD 0
+            data.SetData("CanUploadToCloudClipboard", new MemoryStream(new byte[4]));      // DWORD 0
+        }
+        try
+        {
+            Clipboard.SetDataObject(data, copy: true, retryTimes: 5, retryDelay: 50);
+            return Native.GetClipboardSequenceNumber();
+        }
+        catch { return 0; }
+    }
+
+    /// Kopi av alt på utklippstavlen nå, så det kan settes tilbake etter at en hemmelighet er limt inn
+    static DataObject? SnapshotClipboard()
+    {
+        try
+        {
+            var current = Clipboard.GetDataObject();
+            if (current == null) return null;
+            var copy = new DataObject();
+            foreach (var format in current.GetFormats(autoConvert: false))
+            {
+                try { if (current.GetData(format, autoConvert: false) is { } d) copy.SetData(format, d); }
+                catch { /* noen formater kan ikke leses ut – de hoppes over */ }
+            }
+            return copy;
+        }
+        catch { return null; }
     }
 
     /// Ctrl+Alt+End til RDP-klienten, som sender Ctrl+Alt+Delete videre
@@ -176,22 +332,29 @@ sealed class TrayApp : ApplicationContext
 
     /// secret: feilmeldinger skal ikke avsløre innholdet.
     /// pressEnter: Enter til slutt – bare hvis hele teksten ble skrevet (ikke avbrutt med Esc).
-    void TypeText(string raw, int countdown, bool secret, bool clearClipboard, bool pressEnter = false)
+    /// codeMode: nøytraliser auto-innrykk og autofullføring ved linjeskift (se Typer.CodeNewline).
+    /// username: skrives først, med Tab mellom brukernavn og tekst.
+    /// target: oppsett for denne skrivingen (E under bla-og-slipp); ellers valget i menyen.
+    void TypeText(string raw, int countdown, bool secret, bool clearClipboard, bool pressEnter = false,
+                  bool codeMode = false, string? username = null, Target? target = null)
     {
         if (busy) return;
         string text = TextUtil.Normalize(raw).Trim('\r', '\n');
         if (text.Length == 0) { SystemSounds.Beep.Play(); return; }
+        string? user = username == null ? null : TextUtil.Normalize(username);
 
         var opts = new Typer.Options
         {
-            Target = settings.Target,
+            Target = target ?? settings.Target,
             DelayMs = settings.DelayMs,
             AltGrAsCtrlAlt = settings.AltGrAsCtrlAlt,
+            CodeMode = codeMode,
         };
         var map = KeyMap.Build(opts.Target);
         if (opts.Target != Target.Unicode)
         {
-            var missing = text.Where(c => c is not (' ' or '\t' or '\r' or '\n') && !map.ContainsKey(c)).ToList();
+            var missing = ((user ?? "") + text)
+                .Where(c => c is not (' ' or '\t' or '\r' or '\n') && !map.ContainsKey(c)).ToList();
             if (missing.Count > 0)
             {
                 Alert("Kan ikke skrive alle tegnene", secret
@@ -221,7 +384,19 @@ sealed class TrayApp : ApplicationContext
             if (!typer.IsCancelled)
             {
                 OnUi(() => SetIcon(TrayIcons.Typing()));
-                ok = typer.Type(text, map, opts);
+                ok = true;
+                if (user != null)
+                {
+                    // Brukernavnet skrives uten kodemodus; Tab flytter til passordfeltet
+                    var plain = new Typer.Options
+                    {
+                        Target = opts.Target, DelayMs = opts.DelayMs, AltGrAsCtrlAlt = opts.AltGrAsCtrlAlt,
+                    };
+                    ok = typer.Type(user + "\t", map, plain);
+                    for (int t = 0; t < TabPauseMs / 50 && ok && !typer.IsCancelled; t++) Thread.Sleep(50);
+                    ok = ok && !typer.IsCancelled;
+                }
+                if (ok) ok = typer.Type(text, map, opts);
                 if (ok && pressEnter)
                 {
                     Thread.Sleep(100);

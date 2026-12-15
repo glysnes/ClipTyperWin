@@ -11,6 +11,7 @@ sealed class Settings
     public int CountdownSeconds { get; set; } = 2;
     public bool AltGrAsCtrlAlt { get; set; }
     public bool ClearAfter { get; set; }
+    public bool PersistHistory { get; set; } = true;   // historikken huskes etter omstart (kryptert)
     public bool AutostartInitialized { get; set; }
 
     static string Folder => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "ClipTyper");

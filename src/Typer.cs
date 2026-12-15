@@ -17,6 +17,7 @@ sealed class Typer
         public Target Target = Target.Norwegian;
         public int DelayMs = 12;
         public bool AltGrAsCtrlAlt;   // noen RDP-oppsett forstår ikke høyre Alt som AltGr
+        public bool CodeMode;         // nøytraliser auto-innrykk og autofullføring ved hvert linjeskift
     }
 
     // Virtuelle tastkoder for modifikatorene, til å se om brukeren fortsatt holder dem nede
@@ -46,9 +47,9 @@ sealed class Typer
                 if (ch == '\r')
                 {
                     if (i + 1 < text.Length && text[i + 1] == '\n') continue;   // \r\n = ett linjeskift
-                    Press(new Stroke(KeyMap.ScanEnter, false), o);
+                    Newline(o);
                 }
-                else if (ch == '\n') Press(new Stroke(KeyMap.ScanEnter, false), o);
+                else if (ch == '\n') Newline(o);
                 else if (ch == '\t') Press(new Stroke(KeyMap.ScanTab, false), o);
                 else if (ch == ' ') Press(new Stroke(KeyMap.ScanSpace, false), o);
                 else if (o.Target == Target.Unicode)
@@ -78,8 +79,46 @@ sealed class Typer
         }
     }
 
-    /// Enter alene (etter teksten)
+    void Newline(Options o)
+    {
+        if (o.CodeMode) CodeNewline(o); else Press(new Stroke(KeyMap.ScanEnter, false), o);
+    }
+
+    /// Linjeskift i kode-editorer (SSMS, Visual Studio, PowerShell ISE o.l.):
+    /// 1. Esc lukker en eventuell autofullføringsliste – ellers bruker den opp Enter (linjeskiftet forsvinner).
+    /// 2. Etter Enter merkes auto-innrykket (Shift+Home), erstattes med ett mellomrom og slettes,
+    ///    så markøren står i kolonne 0 og linjens eget innrykk kan skrives som det er.
+    ///    Mellomrom + Backspace i stedet for bare Backspace, så linjeskiftet ikke slettes når det ikke var noe innrykk.
+    void CodeNewline(Options o)
+    {
+        Press(new Stroke(KeyMap.ScanEsc, false), o);
+        Thread.Sleep(20);
+        Press(new Stroke(KeyMap.ScanEnter, false), o);
+        Thread.Sleep(40);   // la editoren rykke inn før vi rydder
+        Press(new Stroke(KeyMap.ScanHome, true, Shift: true), o);
+        Press(new Stroke(KeyMap.ScanSpace, false), o);
+        Press(new Stroke(KeyMap.ScanBackspace, false), o);
+    }
+
+    /// Enter alene (etter teksten eller etter innliming)
     public void PressEnter(Options o) => Press(new Stroke(KeyMap.ScanEnter, false), o);
+
+    /// Tab alene (mellom brukernavn og passord)
+    public void PressTab(Options o) => Press(new Stroke(KeyMap.ScanTab, false), o);
+
+    /// Syntetisk Ctrl+V. Sendes som virtuelle taster (med skannekode), så programmet på denne maskinen
+    /// tolker den med sitt eget oppsett.
+    public static void CtrlV()
+    {
+        const ushort VK_CONTROL = 0x11, VK_V = 0x56;
+        VirtualKey(VK_CONTROL, KeyMap.ScanLCtrl, down: true); Thread.Sleep(10);
+        VirtualKey(VK_V, 0x2F, down: true); Thread.Sleep(10);
+        VirtualKey(VK_V, 0x2F, down: false); Thread.Sleep(10);
+        VirtualKey(VK_CONTROL, KeyMap.ScanLCtrl, down: false);
+    }
+
+    static void VirtualKey(ushort vk, ushort scan, bool down) =>
+        Send(new Native.KEYBDINPUT { wVk = vk, wScan = scan, dwFlags = down ? 0 : Native.KEYEVENTF_KEYUP });
 
     /// Ctrl+Alt+End – Remote Desktop gjør den om til Ctrl+Alt+Delete på maskinen på andre siden.
     /// (Ekte Ctrl+Alt+Delete kan ikke sendes syntetisk; Windows fanger den lokalt.)
