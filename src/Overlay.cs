@@ -20,9 +20,11 @@ sealed class OverlayContent
     public bool Concealed;                               // skjult innhold – vises ikke
     public string Action = "";                           // hva som skjer når Ctrl+Shift slippes
     public char ActionGlyph;
-    public List<(char Glyph, string Text)> Flags = new();       // aktive valg (Enter, kodemodus …)
+    // Valg (Enter, kodemodus …), på eller av. Variants: alle tekster den kan vise, så bredden er fast.
+    public List<(char Glyph, string Text, string[] Variants, bool On)> Flags = new();
     public List<WheelItem> Wheel = new();
-    public List<(string Key, string Label, bool Enabled)> Hints = new();   // tastetopp + forklaring
+    // Tastetopp + forklaring. Variants: alle forklaringer den kan vise, så bredden er fast.
+    public List<(string Key, string Label, string[] Variants, bool Enabled)> Hints = new();
 }
 
 /// Flytende overlay som aldri tar fokus, ikke tar imot musen og ikke vises i skjermopptak.
@@ -496,21 +498,25 @@ sealed class Overlay : NativeWindow, IDisposable
         x = DrawText(g, "→", small, Color.FromArgb(90, 255, 255, 255), x, cy) + 10;
         DrawText(g, c.Action, big, Color.White, x, cy);
 
-        // Merkelappene legges fra høyre kant og innover
+        // Merkelappene legges fra høyre kant og innover, på faste plasser: i listas farge når valget er på,
+        // som en svak kontur når det er av
         float right = W - Pad;
         using var chipFont = new Font("Segoe UI Semibold", 11.5f, GraphicsUnit.Pixel);
-        var fg = Blend(c.Tint, Color.White, 0.35f);
         for (int i = c.Flags.Count - 1; i >= 0; i--)
         {
-            var (glyph, text) = c.Flags[i];
-            float tw = g.MeasureString(text, chipFont, 200, StringFormat.GenericTypographic).Width;
+            var (glyph, text, variants, on) = c.Flags[i];
+            var fg = on ? Blend(c.Tint, Color.White, 0.35f) : Color.FromArgb(77, 255, 255, 255);
+            float tw = WidestText(g, text, variants, chipFont);
             float cw = 9 + 12 + 5 + tw + 10;
             var rect = new RectangleF(right - cw, cy - 10, cw, 20);
             using (var path = Rounded(rect, 10))
             {
-                using var fill = new SolidBrush(Color.FromArgb(51, c.Tint));
-                g.FillPath(fill, path);
-                using var border = new Pen(Color.FromArgb(140, c.Tint), 1);
+                if (on)
+                {
+                    using var fill = new SolidBrush(Color.FromArgb(51, c.Tint));
+                    g.FillPath(fill, path);
+                }
+                using var border = new Pen(on ? Color.FromArgb(140, c.Tint) : Color.FromArgb(31, 255, 255, 255), 1);
                 g.DrawPath(border, path);
             }
             DrawGlyph(g, glyph, 10, fg, new RectangleF(rect.X + 9, rect.Y, 12, 20));
@@ -527,10 +533,10 @@ sealed class Overlay : NativeWindow, IDisposable
         using var labelFont = new Font("Segoe UI", 11.5f, GraphicsUnit.Pixel);
         float x = 0;
         int row = 0;
-        foreach (var (key, label, enabled) in c.Hints)
+        foreach (var (key, label, variants, enabled) in c.Hints)
         {
             float kw = Math.Max(22, g.MeasureString(key, keyFont, 200, StringFormat.GenericTypographic).Width + 12);
-            float lw = g.MeasureString(label, labelFont, 300, StringFormat.GenericTypographic).Width;
+            float lw = WidestText(g, label, variants, labelFont);   // fast bredde, så nabotastene ikke flytter seg
             float total = kw + 6 + lw;
             if (x > 0 && x + total > Inner) { row++; x = 0; }
             result.Add((x, row, kw, key, label, enabled));
@@ -565,6 +571,10 @@ sealed class Overlay : NativeWindow, IDisposable
     }
 
     // MARK: Hjelpere
+
+    /// Bredden til den lengste av teksten og variantene
+    static float WidestText(Graphics g, string text, string[] variants, Font f) =>
+        variants.Append(text).Max(s => g.MeasureString(s, f, 300, StringFormat.GenericTypographic).Width);
 
     /// Tegner tekst vertikalt sentrert på cy; returnerer høyre kant
     static float DrawText(Graphics g, string s, Font f, Color color, float x, float cy)

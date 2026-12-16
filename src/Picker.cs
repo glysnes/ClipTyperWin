@@ -4,8 +4,8 @@ namespace ClipTyper;
 
 // MARK: - Bla-og-slipp
 // Mens Ctrl+Shift holdes blar hvert trykk på V til neste element. Slipp = lim inn (eller tastetrykk i
-// RDP-klienter). Er Alt trykket i løpet av økten byttes det om – Alt huskes, så det spiller ingen rolle om
-// den slippes før Ctrl+Shift.
+// RDP-klienter). Hvert nytt trykk på Alt bytter mellom å lime inn og skrive – valget huskes, så det spiller
+// ingen rolle om Alt slippes før Ctrl+Shift.
 // I historikken slår K kodemodus av/på (gjelder bare når det skrives som tastetrykk): auto-innrykk og
 // autofullføring i kode-editorer nøytraliseres ved hvert linjeskift.
 // E bytter mellom norsk og engelsk (US) oppsett for denne økten (bare når det skrives med skannekoder).
@@ -44,7 +44,7 @@ sealed class Picker : IDisposable
     Session? session;
     List<int> order = new();     // gjenværende indekser i økten (Del fjerner herfra)
     int index;
-    bool optionSeen;             // Alt er sett i løpet av økten
+    bool optionFlipped;          // hvert nytt trykk på Alt bytter mellom å skrive og lime inn
     bool? enterOverride;         // satt med Enter – gjelder resten av økten
     bool codeMode, userMode, layoutSwapped;
     readonly Overlay overlay = new();
@@ -65,7 +65,7 @@ sealed class Picker : IDisposable
 
     public Kind? ActiveKind => session?.Kind;
 
-    bool TypeIt => (session?.TypeByDefault ?? false) != optionSeen;
+    bool TypeIt => (session?.TypeByDefault ?? false) != optionFlipped;
     bool CanSwapLayout => session is { Target: not Target.Unicode };
     Target EffectiveTarget
     {
@@ -89,8 +89,10 @@ sealed class Picker : IDisposable
         index = 0;
         enterOverride = null;
         codeMode = userMode = layoutSwapped = false;
-        optionSeen = Pressed(VK_MENU);
+        optionFlipped = Pressed(VK_MENU);   // holdt nede ved start = ett trykk
         down.Clear();
+        // En Alt som allerede er nede regnes som sett, så autorepetisjonen ikke bytter tilbake
+        foreach (uint vk in new uint[] { 0xA4, 0xA5 }) if (Pressed((int)vk)) down.Add(vk);
         hook = Native.SetWindowsHookEx(Native.WH_KEYBOARD_LL, hookProc, Native.GetModuleHandle(null), 0);
         poll.Start();
         Show(roll: false);
@@ -129,7 +131,7 @@ sealed class Picker : IDisposable
         switch (vk)
         {
             case 0x12 or 0xA4 or 0xA5:   // Alt
-                if (!optionSeen) { optionSeen = true; Show(roll: false); }
+                optionFlipped = !optionFlipped; Show(roll: false);
                 break;
             case 0x1B: End(); break;                                         // Esc
             case 0x2E or 0x08: if (s.Remove != null) RemovePressed(); break;  // Delete / Backspace
@@ -187,7 +189,7 @@ sealed class Picker : IDisposable
     void Show(bool roll)
     {
         if (session is not { } s) return;
-        bool pasteNow = s.TypeByDefault == optionSeen;
+        bool pasteNow = s.TypeByDefault == optionFlipped;
         int i = order[index];
         bool codeActive = s.Code && codeMode && !pasteNow;
         bool swapActive = layoutSwapped && CanSwapLayout && !pasteNow;
@@ -212,22 +214,27 @@ sealed class Picker : IDisposable
             ActionGlyph = (char)(pasteNow ? 0xE77F : 0xE765),
         };
 
-        if (UserFor(i)) c.Flags.Add(((char)0xE77B, "Brukernavn"));
-        if (s.Enter != null && EnterFor(i)) c.Flags.Add(((char)0xE751, "Enter"));
-        if (codeActive) c.Flags.Add(((char)0xE943, "Kode"));
-        if (swapActive) c.Flags.Add(((char)0xE774, EffectiveTarget == Target.Us ? "EN" : "NO"));
+        // Faste plasser hele økten: et valg som er av vises dempet i stedet for å forsvinne,
+        // så merkelappene ikke flytter seg når man bytter mellom å skrive og lime inn
+        string[] none = [];
+        if (s.HasUser != null) c.Flags.Add(((char)0xE77B, "Brukernavn", none, UserFor(i)));
+        if (s.Enter != null) c.Flags.Add(((char)0xE751, "Enter", none, EnterFor(i)));
+        if (s.Code) c.Flags.Add(((char)0xE943, "Kode", none, codeActive));
+        if (CanSwapLayout) c.Flags.Add(((char)0xE774, EffectiveTarget == Target.Us ? "EN" : "NO", ["EN", "NO"], swapActive));
 
-        // Samme taster hele økten (det som ikke gjelder nå vises dempet), så overlayet ikke endrer størrelse
-        c.Hints.Add((((char)NextKey(s.Kind)).ToString(), "neste", true));
-        c.Hints.Add(("Alt", optionSeen ? "byttet" : pasteNow ? "skriv i stedet" : "lim inn i stedet", !optionSeen));
-        if (s.Enter != null) c.Hints.Add(("Enter", EnterFor(i) ? "uten Enter" : "med Enter", true));
-        if (s.HasUser != null) c.Hints.Add(("U", userMode ? "bare passord" : "med brukernavn", HasUser(i)));
-        if (s.Code) c.Hints.Add(("K", codeMode ? "uten kodemodus" : "kodemodus", !pasteNow));
-        if (CanSwapLayout) c.Hints.Add(("E", EffectiveTarget == Target.Us ? "norsk" : "engelsk", !pasteNow));
-        if (s.Save != null) c.Hints.Add(("P", "lagre som passord", true));
-        if (s.SaveFunction != null) c.Hints.Add(("F", "lagre som funksjon", !concealed));
-        if (s.Remove != null) c.Hints.Add(("Del", "fjern", true));
-        c.Hints.Add(("Esc", "avbryt", true));
+        // Samme taster hele økten (det som ikke gjelder nå vises dempet), og hver forklaring er like bred
+        // som sin lengste variant, så tastene står på samme plass uansett hva de viser
+        c.Hints.Add((((char)NextKey(s.Kind)).ToString(), "neste", none, true));
+        c.Hints.Add(("Alt", pasteNow ? "skriv i stedet" : "lim inn i stedet", ["skriv i stedet", "lim inn i stedet"], true));
+        if (s.Enter != null) c.Hints.Add(("Enter", EnterFor(i) ? "uten Enter" : "med Enter", ["uten Enter", "med Enter"], true));
+        if (s.HasUser != null)
+            c.Hints.Add(("U", userMode ? "bare passord" : "med brukernavn", ["bare passord", "med brukernavn"], HasUser(i)));
+        if (s.Code) c.Hints.Add(("K", codeMode ? "uten kodemodus" : "kodemodus", ["uten kodemodus", "kodemodus"], !pasteNow));
+        if (CanSwapLayout) c.Hints.Add(("E", EffectiveTarget == Target.Us ? "norsk" : "engelsk", ["norsk", "engelsk"], !pasteNow));
+        if (s.Save != null) c.Hints.Add(("P", "lagre som passord", none, true));
+        if (s.SaveFunction != null) c.Hints.Add(("F", "lagre som funksjon", none, !concealed));
+        if (s.Remove != null) c.Hints.Add(("Del", "fjern", none, true));
+        c.Hints.Add(("Esc", "avbryt", none, true));
 
         // Rullehjulet: opptil to naboer over og under. Over vises bare elementer som faktisk ligger før
         // (ingen omløp), så det er tomt over det første – da ser man at man står på det første. Under går
