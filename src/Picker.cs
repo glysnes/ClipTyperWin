@@ -9,7 +9,7 @@ namespace ClipTyper;
 // I historikken slår K kodemodus av/på (gjelder bare når det skrives som tastetrykk): auto-innrykk og
 // autofullføring i kode-editorer nøytraliseres ved hvert linjeskift.
 // E bytter mellom norsk og engelsk (US) oppsett for denne økten (bare når det skrives med skannekoder).
-// Del fjerner elementet, Esc avbryter.
+// Del fjerner elementet, Esc eller Q avbryter (Ctrl+Shift+Esc når ikke frem til Windows i noen VM-er, f.eks. UTM).
 // Passord (Ctrl+Shift+B) og funksjoner (Ctrl+Shift+X) kommer i del 3; Session har allerede plass til dem
 // (Enter, brukernavn, lagre som passord/funksjon), som i Mac-utgaven.
 //
@@ -133,7 +133,7 @@ sealed class Picker : IDisposable
             case 0x12 or 0xA4 or 0xA5:   // Alt
                 optionFlipped = !optionFlipped; Show(roll: false);
                 break;
-            case 0x1B: End(); break;                                         // Esc
+            case 0x1B or 0x51: End(); break;                                 // Esc eller Q (Esc når ikke frem i noen VM-er)
             case 0x2E or 0x08: if (s.Remove != null) RemovePressed(); break;  // Delete / Backspace
             case 0x0D: if (s.Enter != null) { enterOverride = !EnterFor(order[index]); Show(false); } break;
             case 0x4B: if (s.Code) { codeMode = !codeMode; Show(false); } break;                // K
@@ -234,7 +234,7 @@ sealed class Picker : IDisposable
         if (s.Save != null) c.Hints.Add(("P", "lagre som passord", none, true));
         if (s.SaveFunction != null) c.Hints.Add(("F", "lagre som funksjon", none, !concealed));
         if (s.Remove != null) c.Hints.Add(("Del", "fjern", none, true));
-        c.Hints.Add(("Esc", "avbryt", none, true));
+        c.Hints.Add(("Esc/Q", "avbryt", none, true));
 
         // Rullehjulet: opptil to naboer over og under. Over vises bare elementer som faktisk ligger før
         // (ingen omløp), så det er tomt over det første – da ser man at man står på det første. Under går
